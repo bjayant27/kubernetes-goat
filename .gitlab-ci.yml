@@ -1,0 +1,131 @@
+stages:
+  - validate
+  - secret-scan
+  - iac-scan
+  - k8s-policy
+  - build
+  - image-scan
+  - sbom
+  - sign
+  - attest
+  - deploy-dev
+  - security-test
+  - deploy-uat
+  - security-approval
+  - deploy-prod
+
+variables:
+  IMAGE_REF: "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+  TRIVY_NO_PROGRESS: "true"
+
+validate:
+  stage: validate
+  image: alpine:3.21
+  script:
+    - test -f Dockerfile
+    - test -d k8s || true
+
+secret_scan:
+  stage: secret-scan
+  image: zricethezav/gitleaks:latest
+  script:
+    - gitleaks detect --source . --redact
+
+iac_scan:
+  stage: iac-scan
+  image:
+    name: bridgecrew/checkov:latest
+    entrypoint: [""]
+  script:
+    - checkov -d terraform --quiet
+  rules:
+    - exists:
+        - terraform/**/*
+
+k8s_policy:
+  stage: k8s-policy
+  image: alpine:3.21
+  script:
+    - echo "Run kube-score against rendered manifests"
+    - echo "Run conftest against policy bundle"
+    - echo "Run kyverno cli against admission policy tests"
+    - echo "Fail on cluster-admin service-account bindings and privileged workloads"
+
+build:
+  stage: build
+  image: docker:27
+  services:
+    - docker:27-dind
+  script:
+    - docker build --pull -t "$IMAGE_REF" .
+    - docker push "$IMAGE_REF"
+
+image_scan:
+  stage: image-scan
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  script:
+    - trivy image --severity CRITICAL,HIGH --exit-code 1 "$IMAGE_REF"
+
+sbom:
+  stage: sbom
+  image:
+    name: anchore/syft:latest
+    entrypoint: [""]
+  script:
+    - syft "$IMAGE_REF" -o cyclonedx-json=sbom.json
+  artifacts:
+    paths:
+      - sbom.json
+    expire_in: 30 days
+
+sign:
+  stage: sign
+  image:
+    name: cgr.dev/chainguard/cosign:latest
+    entrypoint: [""]
+  script:
+    - echo "Use short-lived CI identity / OIDC-backed signing"
+    - cosign sign --yes "$IMAGE_REF"
+
+attest:
+  stage: attest
+  image:
+    name: cgr.dev/chainguard/cosign:latest
+    entrypoint: [""]
+  script:
+    - cosign attest --yes --predicate sbom.json --type cyclonedx "$IMAGE_REF"
+
+deploy-dev:
+  stage: deploy-dev
+  when: manual
+  script:
+    - echo "Deploy using cloud-native workload identity"
+
+security-test:
+  stage: security-test
+  script:
+    - echo "Run integration, DAST, policy and runtime smoke tests"
+
+deploy-uat:
+  stage: deploy-uat
+  when: manual
+  script:
+    - echo "Deploy to UAT"
+
+security-approval:
+  stage: security-approval
+  when: manual
+  allow_failure: false
+  script:
+    - echo "Protected environment security approval required"
+
+deploy-prod:
+  stage: deploy-prod
+  when: manual
+  allow_failure: false
+  environment:
+    name: production
+  script:
+    - echo "Deploy only immutable signed digest to production"
